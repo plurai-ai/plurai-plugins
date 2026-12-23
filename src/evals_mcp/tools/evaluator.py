@@ -282,6 +282,12 @@ async def _handle_optimize(
     """
     normalized = message.strip().lower()
     if normalized not in ("optimize [slm]", "optimize [llm]"):
+        # This error and the entitlement one below send the orchestrator back to
+        # ask_user, but the Model Choice ask has already consumed the gate. Arm
+        # one re-ask, post-commit only: before a commit there is no model choice
+        # to repeat.
+        if state.committed:
+            state.model_reask_armed = True
         return {
             "error": (
                 f"Invalid optimize message {message!r}. Expected exactly "
@@ -293,6 +299,8 @@ async def _handle_optimize(
             )
         }
     if normalized == "optimize [slm]" and not state.slm_allowed:
+        if state.committed:
+            state.model_reask_armed = True
         return {
             "error": (
                 "SLM vibe-training requires a paid Plurai plan. Upgrade at "
@@ -305,6 +313,8 @@ async def _handle_optimize(
                 "Optimized LLM', send 'Optimize [LLM]'."
             ),
         }
+    # A valid pick arrived, so a re-ask armed by an earlier rejection is void.
+    state.model_reask_armed = False
     classifier_id = await _start_optimize_and_await_classifier(
         state, thread_id, message, settings.classifier_wait_timeout_s
     )
@@ -381,6 +391,7 @@ async def _start_evaluator(args: StartEvaluatorArgs, ctx: Context[Any, Any, Any]
     # of _send_message on the very first follow-up.
     state.committed = False
     state.slm_allowed = True
+    state.model_reask_armed = False
 
     return {
         "thread_id": thread.id,
@@ -507,8 +518,9 @@ async def _ask_user(args: AskUserArgs, ctx: Context[Any, Any, Any]) -> dict[str,
     # Single gate: only allow ask_user right after a tool that armed
     # has_questions — start_evaluator, a send_message that re-armed it, or a
     # search_evaluators that returned matches. Stops the model from injecting
-    # its own questions before any flow has begun.
-    if not state.has_questions:
+    # its own questions before any flow has begun. A rejected Optimize arms
+    # model_reask_armed instead, for the one model re-ask its error asks for.
+    if not state.has_questions and not state.model_reask_armed:
         return {
             "error": (
                 "You must call start_evaluator or search_evaluators first. "
@@ -516,6 +528,7 @@ async def _ask_user(args: AskUserArgs, ctx: Context[Any, Any, Any]) -> dict[str,
             )
         }
     state.has_questions = False
+    state.model_reask_armed = False
 
     extra = ""
     if state.committed:

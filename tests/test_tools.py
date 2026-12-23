@@ -1086,6 +1086,7 @@ async def test_start_evaluator_happy_path(
     # post-commit branch of _send_message keys off this flag, so a leaked
     # True would mis-route the first follow-up of the new evaluator.
     ctx.request_context.lifespan_context.committed = True
+    ctx.request_context.lifespan_context.model_reask_armed = True
 
     out = await _start_evaluator(
         StartEvaluatorArgs(task_description="Classify outputs as safe or unsafe"),
@@ -1100,6 +1101,7 @@ async def test_start_evaluator_happy_path(
     assert "start_evaluator" in out["platform_constraint"]
     assert ctx.request_context.lifespan_context.has_questions is True
     assert ctx.request_context.lifespan_context.committed is False
+    assert ctx.request_context.lifespan_context.model_reask_armed is False
 
 
 # ── ask_user: gating + decline-fallback ──────────────────────────────────
@@ -1432,6 +1434,107 @@ async def test_handle_optimize_rejects_malformed_payload(
     assert "thr-1" not in state.optimize_runs
     # And the FakeLangGraphClient must not have been driven (no run_agent call).
     assert langgraph_client.runs.calls == []
+
+
+def _model_choice_ask() -> AskUserArgs:
+    return AskUserArgs(
+        questions=[
+            AskUserQuestion(
+                question="Which model would you like to generate?",
+                options=[
+                    AskUserOption(label="SLM", description="SLM"),
+                    AskUserOption(label="Optimized LLM", description="LLM"),
+                ],
+            )
+        ]
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("message", "slm_allowed"),
+    [("Optimize [GPT4]", True), ("Optimize [SLM]", False)],
+    ids=["format", "entitlement"],
+)
+async def test_handle_optimize_rejection_arms_one_model_reask(
+    langgraph_client: FakeLangGraphClient, ctx: Any, message: str, slm_allowed: bool
+) -> None:
+    """Both backstops route the orchestrator back to ask_user for the model
+    choice, after the Model Choice ask has already consumed the gate. That one
+    re-ask must go through, and only that one."""
+    state = ctx.request_context.lifespan_context
+    state.committed = True
+    state.slm_allowed = slm_allowed
+    state.has_questions = True
+    first = await _ask_user(_model_choice_ask(), ctx)
+    assert first["action"] == "ask_user_question"
+
+    out = await _send_message(SendMessageArgs(thread_id="thr-1", message=message), ctx)
+    assert "ask_user" in f"{out['error']} {out.get('recovery_hint', '')}"
+
+    again = await _ask_user(_model_choice_ask(), ctx)
+    assert "error" not in again
+    assert again["action"] == "ask_user_question"
+    third = await _ask_user(_model_choice_ask(), ctx)
+    assert "error" in third
+    assert langgraph_client.runs.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("rejected", "accepted", "slm_allowed"),
+    [("Optimize[SLM]", "Optimize [SLM]", True), ("Optimize [SLM]", "Optimize [LLM]", False)],
+    ids=["format", "entitlement"],
+)
+async def test_handle_optimize_accepted_pick_voids_armed_reask(
+    httpx_mock: Any,
+    langgraph_client: FakeLangGraphClient,
+    ctx: Any,
+    rejected: str,
+    accepted: str,
+    slm_allowed: bool,
+) -> None:
+    """If the orchestrator resends a valid pick instead of re-asking, the run
+    starts with ask_user closed, the same as when no rejection came first."""
+    state = ctx.request_context.lifespan_context
+    state.committed = True
+    state.slm_allowed = slm_allowed
+    state.has_questions = True
+    langgraph_client.set_frames([_state_event({"classifier_id": "cls-1"})])
+    httpx_mock.add_response(
+        url=f"{PLATFORM_API}/classifiers/cls-1",
+        method="GET",
+        json={"id": "cls-1", "slug": "ev", "defaultVersion": {"number": "1.0.0"}},
+    )
+    await _ask_user(_model_choice_ask(), ctx)
+
+    out = await _send_message(SendMessageArgs(thread_id="thr-1", message=rejected), ctx)
+    assert "error" in out
+    out = await _send_message(SendMessageArgs(thread_id="thr-1", message=accepted), ctx)
+    await _drain_background(state)
+    assert out["status"] == "optimization_started"
+
+    mid_run = await _ask_user(_model_choice_ask(), ctx)
+    assert "error" in mid_run
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("message", ["Optimize [GPT4]", "Optimize [SLM]"])
+async def test_handle_optimize_rejection_before_commit_leaves_gate_alone(
+    ctx: Any, message: str
+) -> None:
+    """Before the samples are committed there is no Model Choice ask to repeat,
+    so neither rejection may arm ask_user."""
+    state = ctx.request_context.lifespan_context
+    state.committed = False
+    state.slm_allowed = False
+    state.has_questions = False
+
+    out = await _send_message(SendMessageArgs(thread_id="thr-1", message=message), ctx)
+    assert "error" in out
+
+    again = await _ask_user(_model_choice_ask(), ctx)
+    assert "error" in again
 
 
 @pytest.mark.asyncio
