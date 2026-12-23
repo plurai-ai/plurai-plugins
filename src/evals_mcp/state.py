@@ -52,6 +52,11 @@ class ServerState:
     platform: PlatformClient
     agent: AgentClient
     has_questions: bool = False
+    # Armed by an Optimize rejection after commit, whose error tells the
+    # orchestrator to re-ask the model choice. Lets that one ask_user through
+    # after the Model Choice ask consumed has_questions. Cleared by the next
+    # ask_user or by an accepted Optimize, so a run never starts with it set.
+    model_reask_armed: bool = False
     committed: bool = False
     # Whether the current evaluator's org may run SLM optimization. Set
     # in _send_message at commit time from `GET /plan`, then consumed by
